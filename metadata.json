@@ -1,0 +1,6 @@
+{
+  "name": "Airbeam",
+  "description": "Fast, encrypted peer-to-peer and code-based file sharing across any device with QR pairing, relay fallback, and ZIP bundling.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
