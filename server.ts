@@ -25,6 +25,30 @@ const MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024; // 250 MB per file
 const MAX_SESSION_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB per session
 const MAX_FILES_PER_SESSION = 100;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
+const WS_MAX_PAYLOAD_BYTES = 256 * 1024; // 256 KB max signaling frame
+const MAX_FAILED_PASSCODE_ATTEMPTS = 5;
+const PASSCODE_LOCKOUT_MS = 5 * 60 * 1000; // 5 minutes
+const MULTIPART_OVERHEAD_TOLERANCE_BYTES = 1024 * 1024; // 1 MB overhead buffer
+
+// Parse optional explicit origin allowlist for production CORS & WebSocket checks
+function normalizeOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+const EXPLICIT_ALLOWED_ORIGINS = new Set<string>(
+  [
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    process.env.APP_URL || '',
+  ]
+    .map(normalizeOrigin)
+    .filter((o): o is string => Boolean(o)),
+);
 
 fs.mkdirSync(RELAY_BASE_DIR, { recursive: true });
 
@@ -70,6 +94,9 @@ interface TransferSession {
   };
   senderSocketId?: string;
   receiverSocketId?: string;
+  authorizedReceivers: Set<string>;
+  failedPasscodeAttempts: number;
+  passcodeLockedUntil: number;
   files: StoredFile[];
   totalSize: number;
   relayReady: boolean;
@@ -94,6 +121,32 @@ function hashPasscode(passcode: string): { salt: string; hash: string } {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(passcode, salt, 32).toString('hex');
   return { salt, hash };
+}
+
+function isPasscodeLocked(session: TransferSession): { locked: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (session.passcodeLockedUntil > now) {
+    return { locked: true, retryAfterSec: Math.max(1, Math.ceil((session.passcodeLockedUntil - now) / 1000)) };
+  }
+  if (session.passcodeLockedUntil !== 0 && now >= session.passcodeLockedUntil) {
+    session.passcodeLockedUntil = 0;
+    session.failedPasscodeAttempts = 0;
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+function recordFailedPasscodeAttempt(session: TransferSession): { locked: boolean; retryAfterSec: number } {
+  session.failedPasscodeAttempts += 1;
+  if (session.failedPasscodeAttempts >= MAX_FAILED_PASSCODE_ATTEMPTS) {
+    session.passcodeLockedUntil = Date.now() + PASSCODE_LOCKOUT_MS;
+    return { locked: true, retryAfterSec: Math.ceil(PASSCODE_LOCKOUT_MS / 1000) };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+function resetPasscodeFailures(session: TransferSession): void {
+  session.failedPasscodeAttempts = 0;
+  session.passcodeLockedUntil = 0;
 }
 
 function verifyPasscode(session: TransferSession, passcode?: string): boolean {
@@ -155,23 +208,69 @@ function getIpGroup(ip: string): string {
   return clean.split(':').slice(0, 4).join(':');
 }
 
+function checkRateLimit(key: string, windowMs: number, maxRequests: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const bucket = rateLimitBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  bucket.count += 1;
+  if (bucket.count > maxRequests) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 function createRateLimiter(windowMs: number, maxRequests: number, label: string) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${label}:${getClientIp(req)}`;
-    const now = Date.now();
-    const bucket = rateLimitBuckets.get(key);
-    if (!bucket || now > bucket.resetAt) {
-      rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
-      return next();
-    }
-    bucket.count += 1;
-    if (bucket.count > maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({ error: `Too many requests. Please retry in ${retryAfterSec}s.` });
+    const result = checkRateLimit(`${label}:${getClientIp(req)}`, windowMs, maxRequests);
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
+      return res.status(429).json({ error: `Too many requests. Please retry in ${result.retryAfterSec}s.` });
     }
     next();
   };
+}
+
+function validateRequestOrigin(req: http.IncomingMessage): { allowed: boolean; origin: string | null } {
+  const rawOrigin = req.headers.origin;
+  if (!rawOrigin || typeof rawOrigin !== 'string') {
+    return { allowed: true, origin: null };
+  }
+  const normalized = normalizeOrigin(rawOrigin);
+  if (!normalized) return { allowed: false, origin: null };
+
+  // Check explicit allowlist (ALLOWED_ORIGINS / APP_URL) first
+  if (EXPLICIT_ALLOWED_ORIGINS.has(normalized)) {
+    return { allowed: true, origin: normalized };
+  }
+
+  let originHost = '';
+  try {
+    originHost = new URL(normalized).host;
+  } catch {
+    return { allowed: false, origin: null };
+  }
+
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (hostHeader && originHost === hostHeader) {
+    return { allowed: true, origin: normalized };
+  }
+
+  // In development only, permit reverse-proxy X-Forwarded-Host match for preview iframes
+  if (!IS_PROD) {
+    const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+    if (forwardedHost && originHost === forwardedHost) {
+      return { allowed: true, origin: normalized };
+    }
+  }
+
+  return { allowed: false, origin: null };
+}
+
+function getSessionUploadedBytes(session: TransferSession, excludeFileId?: string): number {
+  return session.files.reduce((sum, f) => sum + (f.uploaded && f.id !== excludeFileId ? f.size : 0), 0);
 }
 
 function generateUniqueCode(): string {
@@ -315,27 +414,24 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  // Baseline security headers
+  // Baseline security headers & explicit origin validation
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
-    const origin = req.headers.origin;
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
-    if (origin && host) {
-      try {
-        const originHost = new URL(origin).host;
-        if (originHost === host) {
-          res.setHeader('Access-Control-Allow-Origin', origin);
-          res.setHeader('Vary', 'Origin');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token, X-Share-Token, X-Passcode');
-          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-        }
-      } catch {
-        // Ignore malformed Origin
-      }
+    const originCheck = validateRequestOrigin(req);
+    if (originCheck.origin && originCheck.allowed) {
+      res.setHeader('Access-Control-Allow-Origin', originCheck.origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token, X-Share-Token, X-Passcode');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    } else if (req.headers.origin && IS_PROD && req.path.startsWith('/api/')) {
+      return res.status(403).json({ error: 'Origin not allowed.' });
     }
-    if (req.method === 'OPTIONS') return res.sendStatus(204);
+    if (req.method === 'OPTIONS') {
+      if (req.headers.origin && !originCheck.allowed) return res.sendStatus(403);
+      return res.sendStatus(204);
+    }
     next();
   });
 
@@ -357,13 +453,15 @@ async function startServer() {
     },
   });
 
-  const upload = multer({
-    storage,
-    limits: {
-      fileSize: MAX_FILE_SIZE_BYTES,
-      files: 1,
-    },
-  });
+  function createUploadMiddleware(maxFileBytes: number) {
+    return multer({
+      storage,
+      limits: {
+        fileSize: maxFileBytes,
+        files: 1,
+      },
+    }).single('file');
+  }
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -439,6 +537,9 @@ async function startServer() {
           accentColor: /^#[0-9a-fA-F]{6}$/.test(sender?.accentColor || '') ? sender.accentColor : '#2563eb',
           osLabel: String(sender?.osLabel || 'Browser').slice(0, 32),
         },
+        authorizedReceivers: new Set<string>(),
+        failedPasscodeAttempts: 0,
+        passcodeLockedUntil: 0,
         files: normalizedFiles,
         totalSize,
         relayReady: false,
@@ -466,6 +567,15 @@ async function startServer() {
       return res.status(404).json({ error: 'Transfer not found or expired.' });
     }
 
+    const lock = isPasscodeLocked(session);
+    if (session.passcodeHash && lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many incorrect passcode attempts. Try again in ${lock.retryAfterSec}s.`,
+        requiresPasscode: true,
+      });
+    }
+
     const passcode = typeof req.headers['x-passcode'] === 'string' ? req.headers['x-passcode'] : typeof req.query.passcode === 'string' ? req.query.passcode : undefined;
     const token = typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'] : typeof req.query.token === 'string' ? req.query.token : undefined;
 
@@ -473,6 +583,16 @@ async function startServer() {
     const needsPasscode = Boolean(session.passcodeHash && !verifyPasscode(session, passcode));
 
     if (needsPasscode) {
+      if (passcode) {
+        const nextLock = recordFailedPasscodeAttempt(session);
+        if (nextLock.locked) {
+          res.setHeader('Retry-After', String(nextLock.retryAfterSec));
+          return res.status(429).json({
+            error: `Too many incorrect passcode attempts. Locked for ${nextLock.retryAfterSec}s.`,
+            requiresPasscode: true,
+          });
+        }
+      }
       return res.status(401).json({
         error: passcode ? 'Incorrect passcode.' : 'This transfer is protected by a passcode.',
         requiresPasscode: true,
@@ -483,6 +603,8 @@ async function startServer() {
       });
     }
 
+    if (session.passcodeHash) resetPasscodeFailures(session);
+
     if (session.passcodeHash || tokenMatches || req.params.identifier.replace(/\D/g, '') === session.code || req.params.identifier === session.sessionId) {
       return res.json(serializePublicSession(session));
     }
@@ -490,7 +612,7 @@ async function startServer() {
     return res.status(403).json({ error: 'Access denied.' });
   });
 
-  // Upload one file to temporary relay storage (sender ownerToken required)
+  // Upload one file to temporary relay storage (sender ownerToken + pre-upload quota enforced)
   app.post(
     '/api/sessions/:sessionId/upload',
     createRateLimiter(60_000, 120, 'upload-file'),
@@ -503,9 +625,34 @@ async function startServer() {
       if (!ownerToken || !safeEqual(ownerToken, session.ownerToken)) {
         return res.status(403).json({ error: 'Unauthorized upload token.' });
       }
-      next();
+
+      // Pre-upload session quota check BEFORE writing bytes to disk
+      const usedBytes = getSessionUploadedBytes(session);
+      const remainingBytes = MAX_SESSION_SIZE_BYTES - usedBytes;
+      if (remainingBytes <= 0) {
+        res.setHeader('Connection', 'close');
+        return res.status(413).json({ error: 'Total relay session size limit (500 MB) reached.' });
+      }
+
+      const maxAllowedThisFile = Math.min(MAX_FILE_SIZE_BYTES, remainingBytes);
+      const contentLengthHeader = req.headers['content-length'];
+      if (contentLengthHeader) {
+        const declaredBytes = Number(contentLengthHeader);
+        if (Number.isFinite(declaredBytes) && declaredBytes > maxAllowedThisFile + MULTIPART_OVERHEAD_TOLERANCE_BYTES) {
+          res.setHeader('Connection', 'close');
+          return res.status(413).json({
+            error: `Upload exceeds remaining session quota (${Math.floor(maxAllowedThisFile / (1024 * 1024))} MB allowed).`,
+          });
+        }
+      }
+
+      // Enforce streaming byte limit mid-upload even when Content-Length is absent
+      const dynamicUpload = createUploadMiddleware(maxAllowedThisFile);
+      dynamicUpload(req, res, (err) => {
+        if (err) return next(err);
+        next();
+      });
     },
-    upload.single('file'),
     (req, res) => {
       const session = sessionsById.get(String(req.params.sessionId || ''));
       const uploadedFile = req.file;
@@ -577,14 +724,30 @@ async function startServer() {
       return res.status(404).json({ error: 'Transfer not found or expired.' });
     }
 
+    const lock = isPasscodeLocked(session);
+    if (session.passcodeHash && lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      return res.status(429).json({ error: `Too many incorrect passcode attempts. Try again in ${lock.retryAfterSec}s.` });
+    }
+
     const token = typeof req.query.token === 'string' ? req.query.token : typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'] : '';
     const passcode = typeof req.query.passcode === 'string' ? req.query.passcode : typeof req.headers['x-passcode'] === 'string' ? req.headers['x-passcode'] : '';
     if (!token || !safeEqual(token, session.shareToken)) {
       return res.status(403).json({ error: 'Invalid or missing transfer token.' });
     }
     if (!verifyPasscode(session, passcode)) {
+      if (passcode) {
+        const nextLock = recordFailedPasscodeAttempt(session);
+        if (nextLock.locked) {
+          res.setHeader('Retry-After', String(nextLock.retryAfterSec));
+          return res.status(429).json({
+            error: `Too many incorrect passcode attempts. Locked for ${nextLock.retryAfterSec}s.`,
+          });
+        }
+      }
       return res.status(401).json({ error: 'Valid passcode required.' });
     }
+    if (session.passcodeHash) resetPasscodeFailures(session);
 
     const file = session.files.find((f) => f.id === req.params.fileId);
     if (!file || !file.uploaded || !file.diskPath) {
@@ -616,14 +779,30 @@ async function startServer() {
       return res.status(404).json({ error: 'Transfer not found or expired.' });
     }
 
+    const lock = isPasscodeLocked(session);
+    if (session.passcodeHash && lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      return res.status(429).json({ error: `Too many incorrect passcode attempts. Try again in ${lock.retryAfterSec}s.` });
+    }
+
     const token = typeof req.query.token === 'string' ? req.query.token : typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'] : '';
     const passcode = typeof req.query.passcode === 'string' ? req.query.passcode : typeof req.headers['x-passcode'] === 'string' ? req.headers['x-passcode'] : '';
     if (!token || !safeEqual(token, session.shareToken)) {
       return res.status(403).json({ error: 'Invalid or missing transfer token.' });
     }
     if (!verifyPasscode(session, passcode)) {
+      if (passcode) {
+        const nextLock = recordFailedPasscodeAttempt(session);
+        if (nextLock.locked) {
+          res.setHeader('Retry-After', String(nextLock.retryAfterSec));
+          return res.status(429).json({
+            error: `Too many incorrect passcode attempts. Locked for ${nextLock.retryAfterSec}s.`,
+          });
+        }
+      }
       return res.status(401).json({ error: 'Valid passcode required.' });
     }
+    if (session.passcodeHash) resetPasscodeFailures(session);
 
     const readyFiles = session.files.filter((f) => f.uploaded && f.diskPath);
     if (readyFiles.length === 0) {
@@ -677,7 +856,7 @@ async function startServer() {
   // Upload error handler (multer size limits)
   app.use((err: Error & { code?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err?.code === 'LIMIT_FILE_SIZE') {
-      return res.status(413).json({ error: 'File exceeds the maximum relay size of 250 MB.' });
+      return res.status(413).json({ error: 'File exceeds the maximum relay size or remaining 500 MB session quota.' });
     }
     if (err) {
       return res.status(400).json({ error: err.message || 'Upload error.' });
@@ -685,17 +864,30 @@ async function startServer() {
     next();
   });
 
-  // WebSocket signaling server attached to same HTTP server
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // WebSocket signaling server attached to same HTTP server (max 256 KB frames + origin check)
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
+    verifyClient: (info, done) => {
+      const originCheck = validateRequestOrigin(info.req);
+      if (!originCheck.allowed) {
+        done(false, 403, 'Origin not allowed');
+        return;
+      }
+      done(true);
+    },
+  });
+
+  wss.on('error', (err) => {
+    console.error('WebSocketServer error:', err.message);
+  });
 
   wss.on('connection', (ws, req) => {
     const socketId = crypto.randomUUID();
-    const ipGroup = getIpGroup(getClientIp(req));
+    const clientIp = getClientIp(req);
+    const ipGroup = getIpGroup(clientIp);
     let isAlive = true;
-
-    ws.on('pong', () => {
-      isAlive = true;
-    });
 
     const heartbeat = setInterval(() => {
       if (!isAlive) {
@@ -707,7 +899,31 @@ async function startServer() {
       ws.ping();
     }, 25_000);
 
+    ws.on('error', (err: Error & { code?: string }) => {
+      if (err?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1009, 'Message too big');
+        }
+        return;
+      }
+      console.error(`WebSocket client error (${socketId}):`, err?.message || err);
+      clearInterval(heartbeat);
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.terminate();
+      }
+    });
+
+    ws.on('pong', () => {
+      isAlive = true;
+    });
+
     ws.on('message', (raw) => {
+      // General per-socket WebSocket message rate limit
+      if (!checkRateLimit(`ws-msg:${socketId}`, 60_000, 180).allowed) {
+        sendWs(ws, { type: 'error', message: 'Rate limit exceeded. Slow down signaling requests.' });
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString());
@@ -747,6 +963,11 @@ async function startServer() {
       }
 
       if (type === 'session:create') {
+        const createLimit = checkRateLimit(`ws-create:${clientIp}`, 60_000, 15);
+        if (!createLimit.allowed) {
+          sendWs(ws, { type: 'error', message: `Too many sessions created. Retry in ${createLimit.retryAfterSec}s.` });
+          return;
+        }
         const filesRaw = Array.isArray(msg.files) ? msg.files : [];
         if (filesRaw.length === 0 || filesRaw.length > MAX_FILES_PER_SESSION) {
           sendWs(ws, { type: 'error', message: 'Select between 1 and 100 files.' });
@@ -802,6 +1023,9 @@ async function startServer() {
                 osLabel: 'Browser',
               },
           senderSocketId: socketId,
+          authorizedReceivers: new Set<string>(),
+          failedPasscodeAttempts: 0,
+          passcodeLockedUntil: 0,
           files,
           totalSize,
           relayReady: false,
@@ -832,6 +1056,14 @@ async function startServer() {
       }
 
       if (type === 'session:join') {
+        const ipLimit = checkRateLimit(`ws-join-ip:${clientIp}`, 60_000, 20);
+        const sockLimit = checkRateLimit(`ws-join-sock:${socketId}`, 60_000, 10);
+        if (!ipLimit.allowed || !sockLimit.allowed) {
+          const wait = Math.max(ipLimit.retryAfterSec, sockLimit.retryAfterSec);
+          sendWs(ws, { type: 'session:error', message: `Too many join attempts. Please retry in ${wait}s.` });
+          return;
+        }
+
         const identifier = String(msg.code || msg.sessionId || msg.token || '');
         const session = findSessionByIdentifier(identifier);
         if (!session || Date.now() >= session.expiresAt) {
@@ -839,8 +1071,32 @@ async function startServer() {
           sendWs(ws, { type: 'session:error', message: 'Transfer code not found or expired.' });
           return;
         }
+        if (session.status === 'cancelled' || session.status === 'declined' || session.status === 'expired') {
+          sendWs(ws, { type: 'session:error', message: 'This transfer is no longer active.' });
+          return;
+        }
+
+        const lock = isPasscodeLocked(session);
+        if (session.passcodeHash && lock.locked) {
+          sendWs(ws, {
+            type: 'session:error',
+            message: `Too many incorrect passcode attempts. Locked for ${lock.retryAfterSec}s.`,
+          });
+          return;
+        }
+
         const passcode = typeof msg.passcode === 'string' ? msg.passcode : undefined;
         if (!verifyPasscode(session, passcode)) {
+          if (passcode) {
+            const nextLock = recordFailedPasscodeAttempt(session);
+            if (nextLock.locked) {
+              sendWs(ws, {
+                type: 'session:error',
+                message: `Too many incorrect passcode attempts. Locked for ${nextLock.retryAfterSec}s.`,
+              });
+              return;
+            }
+          }
           sendWs(ws, {
             type: 'session:passcode-required',
             sessionId: session.sessionId,
@@ -849,6 +1105,10 @@ async function startServer() {
           });
           return;
         }
+
+        if (session.passcodeHash) resetPasscodeFailures(session);
+
+        session.authorizedReceivers.add(socketId);
         session.receiverSocketId = socketId;
         session.status = 'connected';
         const receiverPeer = peersBySocketId.get(socketId);
@@ -874,7 +1134,11 @@ async function startServer() {
 
       if (type === 'session:accept') {
         const session = sessionsById.get(String(msg.sessionId || ''));
-        if (!session) return;
+        if (!session || Date.now() >= session.expiresAt) return;
+        if (!session.authorizedReceivers.has(socketId)) {
+          sendWs(ws, { type: 'session:error', message: 'Join and verify the transfer before accepting.' });
+          return;
+        }
         session.receiverSocketId = socketId;
         session.status = 'transferring';
         if (session.senderSocketId) {
@@ -893,7 +1157,10 @@ async function startServer() {
 
       if (type === 'session:decline') {
         const session = sessionsById.get(String(msg.sessionId || ''));
-        if (!session) return;
+        if (!session || !session.authorizedReceivers.has(socketId)) {
+          sendWs(ws, { type: 'error', message: 'Unauthorized session action.' });
+          return;
+        }
         session.status = 'declined';
         if (session.senderSocketId) {
           sendWs(peersBySocketId.get(session.senderSocketId)?.ws, {
@@ -907,8 +1174,14 @@ async function startServer() {
       if (type === 'session:cancel') {
         const session = sessionsById.get(String(msg.sessionId || ''));
         if (!session) return;
+        const isSender = socketId === session.senderSocketId;
+        const isReceiver = session.authorizedReceivers.has(socketId);
+        if (!isSender && !isReceiver) {
+          sendWs(ws, { type: 'error', message: 'Unauthorized session cancel request.' });
+          return;
+        }
         session.status = 'cancelled';
-        const targetId = socketId === session.senderSocketId ? session.receiverSocketId : session.senderSocketId;
+        const targetId = isSender ? session.receiverSocketId : session.senderSocketId;
         if (targetId) {
           sendWs(peersBySocketId.get(targetId)?.ws, {
             type: 'session:cancelled',
@@ -921,6 +1194,10 @@ async function startServer() {
       if (type === 'session:request-relay') {
         const session = sessionsById.get(String(msg.sessionId || ''));
         if (!session || !session.senderSocketId) return;
+        if (!session.authorizedReceivers.has(socketId)) {
+          sendWs(ws, { type: 'error', message: 'Unauthorized relay request.' });
+          return;
+        }
         sendWs(peersBySocketId.get(session.senderSocketId)?.ws, {
           type: 'session:request-relay',
           sessionId: session.sessionId,
@@ -931,7 +1208,23 @@ async function startServer() {
       if (type === 'webrtc:offer' || type === 'webrtc:answer' || type === 'webrtc:ice') {
         const session = sessionsById.get(String(msg.sessionId || ''));
         if (!session) return;
-        const targetSocketId = socketId === session.senderSocketId ? session.receiverSocketId : session.senderSocketId;
+        const isSender = socketId === session.senderSocketId;
+        const isReceiver = session.authorizedReceivers.has(socketId);
+
+        if (type === 'webrtc:offer' && !isSender) {
+          sendWs(ws, { type: 'error', message: 'Only the transfer sender can send an offer.' });
+          return;
+        }
+        if (type === 'webrtc:answer' && !isReceiver) {
+          sendWs(ws, { type: 'error', message: 'Only an authorized receiver can send an answer.' });
+          return;
+        }
+        if (type === 'webrtc:ice' && !isSender && !isReceiver) {
+          sendWs(ws, { type: 'error', message: 'Unauthorized ICE signaling message.' });
+          return;
+        }
+
+        const targetSocketId = isSender ? session.receiverSocketId : session.senderSocketId;
         if (targetSocketId) {
           sendWs(peersBySocketId.get(targetSocketId)?.ws, {
             type,
@@ -945,8 +1238,14 @@ async function startServer() {
       if (type === 'transfer:complete') {
         const session = sessionsById.get(String(msg.sessionId || ''));
         if (!session) return;
+        const isSender = socketId === session.senderSocketId;
+        const isReceiver = session.authorizedReceivers.has(socketId);
+        if (!isSender && !isReceiver) {
+          sendWs(ws, { type: 'error', message: 'Unauthorized transfer completion event.' });
+          return;
+        }
         session.status = 'completed';
-        const targetId = socketId === session.senderSocketId ? session.receiverSocketId : session.senderSocketId;
+        const targetId = isSender ? session.receiverSocketId : session.senderSocketId;
         if (targetId) {
           sendWs(peersBySocketId.get(targetId)?.ws, {
             type: 'transfer:complete',
@@ -957,12 +1256,21 @@ async function startServer() {
       }
 
       if (type === 'device:invite') {
+        const inviteLimit = checkRateLimit(`ws-invite:${socketId}`, 60_000, 10);
+        if (!inviteLimit.allowed) {
+          sendWs(ws, { type: 'error', message: `Too many invites sent. Retry in ${inviteLimit.retryAfterSec}s.` });
+          return;
+        }
         const targetDeviceId = String(msg.targetDeviceId || '');
         const targetSocketId = socketIdByDeviceId.get(targetDeviceId);
         const sender = peersBySocketId.get(socketId);
         const session = sessionsById.get(String(msg.sessionId || ''));
-        if (!targetSocketId || !sender || !session) {
-          sendWs(ws, { type: 'error', message: 'Target device is no longer online.' });
+        if (!targetSocketId || !sender || !session || Date.now() >= session.expiresAt) {
+          sendWs(ws, { type: 'error', message: 'Target device is no longer online or session expired.' });
+          return;
+        }
+        if (session.senderSocketId !== socketId) {
+          sendWs(ws, { type: 'error', message: 'Only the session owner can invite devices to this transfer.' });
           return;
         }
         sendWs(peersBySocketId.get(targetSocketId)?.ws, {
@@ -991,6 +1299,13 @@ async function startServer() {
 
     ws.on('close', () => {
       clearInterval(heartbeat);
+      // Clean up stale socket references across active sessions
+      for (const session of sessionsById.values()) {
+        session.authorizedReceivers.delete(socketId);
+        if (session.receiverSocketId === socketId) {
+          session.receiverSocketId = undefined;
+        }
+      }
       const peer = peersBySocketId.get(socketId);
       if (peer && socketIdByDeviceId.get(peer.deviceId) === socketId) {
         socketIdByDeviceId.delete(peer.deviceId);
