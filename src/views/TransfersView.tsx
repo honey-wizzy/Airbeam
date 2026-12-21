@@ -20,6 +20,7 @@ import {
   formatRelativeTime,
   formatSpeed,
 } from '../utils/format';
+import { apiUrl } from '../utils/config';
 import { downloadFilesAsZip, triggerBrowserDownload } from '../utils/zip';
 
 interface TransfersViewProps {
@@ -94,7 +95,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
   const handleDownload = async (record: TransferRecord) => {
     if (record.mode === 'relay' && record.shareToken && (!record.expiresAt || Date.now() < record.expiresAt)) {
-      const url = `/api/sessions/${record.sessionId}/zip?token=${encodeURIComponent(record.shareToken)}`;
+      const url = apiUrl(`/api/sessions/${record.sessionId}/zip?token=${encodeURIComponent(record.shareToken)}`);
       triggerBrowserDownload(url, `airbeam-${record.code}.zip`);
       return;
     }

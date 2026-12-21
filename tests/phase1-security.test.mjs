@@ -4,10 +4,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
+import { buildApiUrl, normalizeApiBaseUrl, normalizeWsUrl } from '../src/utils/config.ts';
 
 const TEST_PORT = Number(process.env.TEST_PORT || 3096);
+const API_ONLY_PORT = Number(process.env.API_ONLY_PORT || 3092);
 const ALLOWED_ORIGIN = 'https://allowed.example';
 const EXTRA_ORIGIN = 'https://extra.example';
+const NETLIFY_ORIGIN = 'https://airbeam-web.netlify.app';
 const EVIL_ORIGIN = 'https://evil.example';
 
 const results = [];
@@ -106,7 +109,7 @@ const child = spawn(process.execPath, ['server.ts'], {
     NODE_ENV: 'production',
     PORT: String(TEST_PORT),
     APP_URL: ALLOWED_ORIGIN,
-    ALLOWED_ORIGINS: EXTRA_ORIGIN,
+    ALLOWED_ORIGINS: `${EXTRA_ORIGIN},${NETLIFY_ORIGIN}`,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -580,6 +583,145 @@ try {
     await httpReq({ method: 'DELETE', path: `/api/sessions/${pc.session.sessionId}`, headers: { 'X-Owner-Token': pc.session.ownerToken } });
 
     s.close(); r.close();
+  }
+
+  // --- SPLIT-HOSTING & CORS CHECKS ---
+  {
+    // 1. Config URL normalization & scheme validation
+    record(
+      'SPLIT',
+      'normalizeApiBaseUrl trims slashes and rejects invalid schemes',
+      normalizeApiBaseUrl('  https://api.airbeam.example///  ') === 'https://api.airbeam.example' &&
+        normalizeApiBaseUrl('http://localhost:3000/') === 'http://localhost:3000' &&
+        normalizeApiBaseUrl('javascript:alert(1)') === '' &&
+        normalizeApiBaseUrl('ftp://bad.example') === '' &&
+        normalizeApiBaseUrl('') === '' &&
+        normalizeApiBaseUrl('not-a-url') === ''
+    );
+    record(
+      'SPLIT',
+      'normalizeWsUrl trims slashes and rejects non-WS schemes',
+      normalizeWsUrl('  wss://api.airbeam.example/ws///  ') === 'wss://api.airbeam.example/ws' &&
+        normalizeWsUrl('ws://localhost:3000/ws/') === 'ws://localhost:3000/ws' &&
+        normalizeWsUrl('https://api.airbeam.example/ws') === '' &&
+        normalizeWsUrl('') === ''
+    );
+    record(
+      'SPLIT',
+      'buildApiUrl handles empty base, leading slash, and full base',
+      buildApiUrl('', '/api/sessions') === '/api/sessions' &&
+        buildApiUrl('', 'api/sessions') === '/api/sessions' &&
+        buildApiUrl('https://api.airbeam.example', '/api/sessions') === 'https://api.airbeam.example/api/sessions' &&
+        buildApiUrl('https://api.airbeam.example', 'api/sessions') === 'https://api.airbeam.example/api/sessions'
+    );
+
+    // 2. Exposed headers for Netlify origin
+    const netlifyHealth = await httpReq({ path: '/api/health', headers: { Origin: NETLIFY_ORIGIN } });
+    const exposeHdr = String(netlifyHealth.headers['access-control-expose-headers'] || '').toLowerCase();
+    record(
+      'SPLIT',
+      'Allowed Netlify origin receives ACAO and exposes Retry-After + Content-Disposition',
+      netlifyHealth.status === 200 &&
+        netlifyHealth.headers['access-control-allow-origin'] === NETLIFY_ORIGIN &&
+        exposeHdr.includes('retry-after') &&
+        exposeHdr.includes('content-disposition'),
+      `status=${netlifyHealth.status} expose=${exposeHdr}`
+    );
+
+    // 3. CORS OPTIONS preflights for upload, session lookup, and delete
+    const preflightUpload = await httpReq({
+      method: 'OPTIONS',
+      path: '/api/sessions/test-id/upload',
+      headers: {
+        Origin: NETLIFY_ORIGIN,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'X-Owner-Token',
+      },
+    });
+    const preflightLookup = await httpReq({
+      method: 'OPTIONS',
+      path: '/api/sessions/123456',
+      headers: {
+        Origin: NETLIFY_ORIGIN,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'X-Share-Token, X-Passcode',
+      },
+    });
+    const preflightDelete = await httpReq({
+      method: 'OPTIONS',
+      path: '/api/sessions/test-id',
+      headers: {
+        Origin: NETLIFY_ORIGIN,
+        'Access-Control-Request-Method': 'DELETE',
+        'Access-Control-Request-Headers': 'X-Owner-Token',
+      },
+    });
+    const allowHdrs = String(preflightUpload.headers['access-control-allow-headers'] || '').toLowerCase();
+    const allowMethods = String(preflightUpload.headers['access-control-allow-methods'] || '').toUpperCase();
+    record(
+      'SPLIT',
+      'OPTIONS preflight succeeds for upload, lookup, and delete from Netlify origin',
+      preflightUpload.status === 204 &&
+        preflightLookup.status === 204 &&
+        preflightDelete.status === 204 &&
+        allowHdrs.includes('x-owner-token') &&
+        allowHdrs.includes('x-share-token') &&
+        allowHdrs.includes('x-passcode') &&
+        allowMethods.includes('POST') &&
+        allowMethods.includes('GET') &&
+        allowMethods.includes('DELETE'),
+      `up=${preflightUpload.status} lk=${preflightLookup.status} del=${preflightDelete.status}`
+    );
+
+    // 4. Netlify origin allowed for WS upgrade
+    const netlifyWs = await openWs(`ws://127.0.0.1:${TEST_PORT}/ws`, { Origin: NETLIFY_ORIGIN });
+    netlifyWs.send({ type: 'ping' });
+    const netlifyPong = await netlifyWs.waitFor((m) => m.type === 'pong');
+    netlifyWs.close();
+    record('SPLIT', 'Netlify origin allowed on WebSocket /ws upgrade', netlifyPong.type === 'pong');
+
+    // 5. API-only production mode (when dist/index.html does not exist)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airbeam-api-only-'));
+    let apiOnlyChild = null;
+    try {
+      fs.copyFileSync(path.resolve('server.ts'), path.join(tmpDir, 'server.ts'));
+      fs.symlinkSync(path.resolve('node_modules'), path.join(tmpDir, 'node_modules'), 'dir');
+      fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      apiOnlyChild = spawn(process.execPath, [path.join(tmpDir, 'server.ts')], {
+        cwd: tmpDir,
+        env: { ...process.env, NODE_ENV: 'production', PORT: String(API_ONLY_PORT), ALLOWED_ORIGINS: NETLIFY_ORIGIN },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      for (let i = 0; i < 40; i++) {
+        try {
+          const h = await httpReq({ port: API_ONLY_PORT, path: '/api/health' });
+          if (h.status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const apiRoot = await httpReq({ port: API_ONLY_PORT, path: '/' });
+      const apiMissing = await httpReq({ port: API_ONLY_PORT, path: '/does-not-exist' });
+      const apiHealth = await httpReq({ port: API_ONLY_PORT, path: '/api/health', headers: { Origin: NETLIFY_ORIGIN } });
+      record(
+        'SPLIT',
+        'API-only production mode serves JSON on / and 404 JSON on unknown routes',
+        apiRoot.status === 200 &&
+          JSON.parse(apiRoot.text).service === 'airbeam-api' &&
+          apiMissing.status === 404 &&
+          JSON.parse(apiMissing.text).error === 'Not found.' &&
+          apiHealth.status === 200,
+        `root=${apiRoot.status} missing=${apiMissing.status} health=${apiHealth.status}`
+      );
+    } finally {
+      if (apiOnlyChild && apiOnlyChild.exitCode === null) {
+        apiOnlyChild.kill('SIGTERM');
+        await new Promise((res) => {
+          const t = setTimeout(res, 2000);
+          apiOnlyChild.once('exit', () => { clearTimeout(t); res(); });
+        });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 } catch (err) {
   record('SUITE', 'Fatal error', false, err.stack || err.message);

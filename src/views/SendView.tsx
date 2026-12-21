@@ -41,6 +41,7 @@ import {
   getFileCategory,
   getFileExtension,
 } from '../utils/format';
+import { apiUrl } from '../utils/config';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB chunks for safe cross-browser WebRTC transfer
 const BUFFER_HIGH_THRESHOLD = 4 * 1024 * 1024;
@@ -291,7 +292,7 @@ export const SendView: React.FC<SendViewProps> = ({
             form.append('relativePath', item.relativePath);
             form.append('file', item.file, item.name);
 
-            xhr.open('POST', `/api/sessions/${targetSession.sessionId}/upload`);
+            xhr.open('POST', apiUrl(`/api/sessions/${targetSession.sessionId}/upload`));
             if (targetSession.ownerToken) {
               xhr.setRequestHeader('X-Owner-Token', targetSession.ownerToken);
             }
@@ -653,7 +654,7 @@ export const SendView: React.FC<SendViewProps> = ({
     transferRecordIdRef.current = generateSafeId('tr');
 
     try {
-      const resp = await fetch('/api/sessions', {
+      const resp = await fetch(apiUrl('/api/sessions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -764,7 +765,7 @@ export const SendView: React.FC<SendViewProps> = ({
     if (session) {
       sendSignal({ type: 'session:cancel', sessionId: session.sessionId });
       if (session.ownerToken) {
-        void fetch(`/api/sessions/${session.sessionId}`, {
+        void fetch(apiUrl(`/api/sessions/${session.sessionId}`), {
           method: 'DELETE',
           headers: { 'X-Owner-Token': session.ownerToken },
         }).catch(() => {});

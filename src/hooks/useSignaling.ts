@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { IncomingInvite, OnlineDevice, UserProfile } from '../types';
+import { getWsUrl } from '../utils/config';
 
 export type SignalingStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
@@ -43,8 +44,7 @@ export function useSignaling(profile: UserProfile, onInvite?: (invite: IncomingI
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/ws`;
+    const url = getWsUrl();
     setStatus(reconnectAttemptRef.current > 0 ? 'reconnecting' : 'connecting');
 
     try {

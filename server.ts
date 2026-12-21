@@ -425,6 +425,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token, X-Share-Token, X-Passcode');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Expose-Headers', 'Retry-After, Content-Disposition');
     } else if (req.headers.origin && IS_PROD && req.path.startsWith('/api/')) {
       return res.status(403).json({ error: 'Origin not allowed.' });
     }
@@ -1344,10 +1345,20 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const indexHtml = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtml)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtml);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({ ok: true, service: 'airbeam-api' });
+      });
+      app.get('*', (_req, res) => {
+        res.status(404).json({ error: 'Not found.' });
+      });
+    }
   }
 
   const shutdown = () => {

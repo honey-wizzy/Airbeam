@@ -32,6 +32,7 @@ import {
   getFileExtension,
   parseCodeFromInput,
 } from '../utils/format';
+import { apiUrl } from '../utils/config';
 import { downloadFilesAsZip, triggerBrowserDownload } from '../utils/zip';
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -161,7 +162,7 @@ export const ReceiveView: React.FC<ReceiveViewProps> = ({
     const base = fileId ? `/api/sessions/${s.sessionId}/files/${fileId}` : `/api/sessions/${s.sessionId}/zip`;
     const params = new URLSearchParams({ token: s.shareToken });
     if (passcodeInput.trim()) params.set('passcode', passcodeInput.trim());
-    return `${base}?${params.toString()}`;
+    return apiUrl(`${base}?${params.toString()}`);
   }, [passcodeInput]);
 
   const hydrateRelayFiles = useCallback(
@@ -218,7 +219,7 @@ export const ReceiveView: React.FC<ReceiveViewProps> = ({
         if (explicitPasscode) headers['X-Passcode'] = explicitPasscode;
 
         const identifier = code.length === 6 ? code : token;
-        const resp = await fetch(`/api/sessions/${encodeURIComponent(identifier)}`, { headers });
+        const resp = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(identifier)}`), { headers });
         const data = await resp.json();
 
         if (resp.status === 401 && data.requiresPasscode) {
